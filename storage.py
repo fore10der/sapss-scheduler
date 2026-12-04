@@ -127,6 +127,14 @@ class Store:
         return {key: value for key, value in content.items()
                 if key not in ('asset_id', 'source', 'source_chat', 'source_ids')}
 
+    @staticmethod
+    def _source_media_index(media, source_id, fallback):
+        """Map a tracked source to its member in a mixed upload/forward album."""
+        for index, item in enumerate(media):
+            if str(item.get('source_id')) == str(source_id):
+                return index
+        return fallback
+
     @classmethod
     def _draft_source(cls, post):
         """Read a draft post's source reference without persisting it in content."""
@@ -364,8 +372,10 @@ class Store:
                     original = json.loads(asset['content'])
                     for index, source_id in enumerate(json.loads(asset['source_ids'])):
                         kind = 'text' if original['kind'] == 'text' else 'photo'
+                        media_index = self._source_media_index(
+                            original.get('media', []), source_id, index)
                         payload = original if kind == 'text' else {
-                            'kind': 'photo', 'media': [original['media'][index]]}
+                            'kind': 'photo', 'media': [original['media'][media_index]]}
                         self.db.execute('''INSERT OR IGNORE INTO pool_mark_jobs
                             (asset_id,source_id,kind,payload) VALUES(?,?,?,?)''',
                             (asset['id'], source_id, kind, json.dumps(payload)))
@@ -427,14 +437,20 @@ class Store:
                 if any(p['status'] != 'pending' for p in posts):
                     continue
                 original = json.loads(asset['content'])
-                index = source_ids.index(source_id)
+                index = self._source_media_index(
+                    original.get('media', []), source_id, source_ids.index(source_id))
 
                 def edited(snapshot):
                     if original.get('kind') != 'album':
                         return self._snapshot(content)
                     if len(content.get('media', [])) != 1:
                         raise ValueError('An album edit must contain exactly one media member.')
-                    snapshot['media'][index] = content['media'][0]
+                    target = self._source_media_index(
+                        snapshot.get('media', []), source_id, index)
+                    replacement = dict(content['media'][0])
+                    if 'source_id' in snapshot['media'][target]:
+                        replacement['source_id'] = snapshot['media'][target]['source_id']
+                    snapshot['media'][target] = replacement
                     return snapshot
 
                 updated = json.dumps(edited(original))

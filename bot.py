@@ -35,6 +35,9 @@ UTC = timezone.utc
 MENU = ReplyKeyboardMarkup(
     [["Create schedule", "View schedules"], ["Needs attention"]], resize_keyboard=True
 )
+COMPOSE_MIN = 2
+COMPOSE_MAX = 10
+COMPOSE_COMMANDS = ("/compose", "/done", "/cancelcompose")
 
 
 def _entities(values, bot):
@@ -138,7 +141,20 @@ def _draft_source_ids(draft):
         ids.update((post.get("source") or {}).get("message_ids", []))
     for pending in draft["pending"].values():
         ids.update(pending.get("items", {}))
+    compose = draft.get("compose")
+    if compose:
+        ids.update(item["source_id"] for item in
+                   (entry["media"] for entry in compose["items"]) if "source_id" in item)
     return ids
+
+
+def _compose_count(compose):
+    return len(compose["items"])
+
+
+def _compose_ordered(compose):
+    """Composition entries in received (message ID) order."""
+    return sorted(compose["items"], key=lambda entry: entry["order"])
 
 
 def _cancel_replacement_pending(replacement):
@@ -180,6 +196,12 @@ async def _summary(context, chat_id):
             lines.append("Too many posts: spacing must be at least one minute. Undo a post or create a wider window.")
     if draft["pending"]:
         lines.append("Receiving album… Commit is blocked until it finishes.")
+    compose = draft.get("compose")
+    if compose is not None:
+        lines.append(
+            f"Composing album: {_compose_count(compose)}/{COMPOSE_MAX} photo(s). "
+            "Use /done to add it as one post or /cancelcompose to discard it; "
+            "Commit is blocked until you finish or cancel.")
     # Avoid Telegram's message-size limit for large drafts.
     text = "\n".join(lines)
     for offset in range(0, len(text), 3500):
@@ -187,6 +209,152 @@ async def _summary(context, chat_id):
             chat_id, text[offset:offset + 3500],
             reply_markup=_draft_keyboard(draft) if offset + 3500 >= len(text) else None,
         )
+
+
+async def _compose_command(context, chat_id, message, command):
+    draft = context.user_data.get("draft")
+    if command == "/compose":
+        if draft is None:
+            await message.reply_text(
+                "Start a schedule draft first. /compose is available while collecting posts.")
+            return
+        if context.user_data.get("step") != "posts":
+            await message.reply_text(
+                "Enter both start and end timestamps before composing an album.")
+            return
+        compose = draft.get("compose")
+        if compose is not None:
+            await message.reply_text(
+                f"Compose mode is already active with {_compose_count(compose)} photo(s). "
+                "Use /done to finish it or /cancelcompose to discard it; your photos are unchanged.")
+            return
+        draft["compose"] = {"items": []}
+        await message.reply_text(
+            "Compose mode is on. Send individual photos or photo albums, and forward pool "
+            "photos if needed. Send /done with 2–10 photos to add one album publication, or "
+            "/cancelcompose to discard the composition. Normal scheduling resumes after /done.")
+        return
+    compose = draft.get("compose") if draft is not None else None
+    if compose is None:
+        await message.reply_text(
+            "Compose mode is not active. Use /compose while collecting posts in a draft.")
+        return
+    if command == "/cancelcompose":
+        count = _compose_count(compose)
+        draft.pop("compose", None)
+        await message.reply_text(
+            f"Composition discarded ({count} photo(s)). Draft posts are unchanged.")
+        await _summary(context, chat_id)
+        return
+    entries = _compose_ordered(compose)
+    count = len(entries)
+    if count < COMPOSE_MIN:
+        await message.reply_text(
+            f"The composition has {count} photo(s); an album needs at least 2. "
+            "Keep sending photos, or use /cancelcompose to discard it.")
+        return
+    if count > COMPOSE_MAX:
+        await message.reply_text(
+            "The composition has more than 10 photos; a Telegram media group cannot hold more. "
+            "Use /cancelcompose and start again.")
+        return
+    try:
+        storage.schedule_times(draft["start"], draft["end"], len(draft["posts"]) + 1)
+    except ValueError:
+        await message.reply_text(
+            "Not completed: posts must be at least one minute apart. "
+            "The composition is unchanged; undo a post or use a wider window.")
+        return
+    media = [entry["media"] for entry in entries]
+    source_ids = [item["source_id"] for item in media if "source_id" in item]
+    post = {"kind": "album", "text": "", "entities": [], "media": media}
+    if source_ids:
+        post["source"] = {"chat_id": str(context.application.bot_data.get("pool_chat_id")),
+                          "message_ids": source_ids}
+    draft.pop("compose", None)
+    draft["posts"].append(post)
+    await message.reply_text(
+        f"Compose finished: added one album publication with {count} photos. "
+        "Compose mode is off; normal scheduling resumed.")
+    await _summary(context, chat_id)
+
+
+async def _compose_message(context, chat_id, draft, compose, message):
+    origin = getattr(message, "forward_origin", None)
+    if origin is not None:
+        pool_id = context.application.bot_data.get("pool_chat_id")
+        if not isinstance(origin, MessageOriginChannel):
+            await message.reply_text(
+                "Not added: Telegram did not attribute this forward to the configured pool "
+                "channel. Your collected photos are unchanged.")
+            return
+        if pool_id is None:
+            await message.reply_text(
+                "Not added: pool forwarding is disabled because POOL_CHAT_ID is not configured. "
+                "Your collected photos are unchanged.")
+            return
+        if str(origin.chat.id) != str(pool_id):
+            await message.reply_text(
+                "Not added: this forward is not attributed to the configured pool channel. "
+                "Your collected photos are unchanged.")
+            return
+        from pool import content_of
+        incoming = content_of(message)
+        if incoming is None or incoming["kind"] != "photo":
+            await message.reply_text(
+                "Not added: only photos can be added to a composition. "
+                "Your collected photos are unchanged.")
+            return
+        source_chat = str(origin.chat.id)
+        store = context.application.bot_data["store"]
+        if store.scheduled_source_ids(source_chat, [origin.message_id]):
+            await message.reply_text(
+                "Not added: " + storage.SCHEDULED_SOURCE_CONFLICT +
+                " Your collected photos are unchanged.")
+            return
+        if store.published_source_ids(source_chat, [origin.message_id]):
+            await message.reply_text(
+                "Not added: this pool source was already published by this scheduler. "
+                "Your collected photos are unchanged.")
+            return
+        if origin.message_id in _draft_source_ids(draft):
+            await message.reply_text(
+                "Not added: this pool source is already in the draft or composition. "
+                "Your collected photos are unchanged.")
+            return
+        if _compose_count(compose) >= COMPOSE_MAX:
+            await message.reply_text(
+                "Not added: a composition can contain at most 10 photos. "
+                "Use /done to finish it or /cancelcompose to discard it.")
+            return
+        media = {**incoming["media"][0], "source_id": origin.message_id}
+        compose["items"].append({"order": message.message_id, "media": media})
+        await message.reply_text(
+            f"Added pool photo to the composition: {_compose_count(compose)}/{COMPOSE_MAX}. "
+            "Source tracking starts only when you Commit; use /done to finish.")
+        return
+    if not message.photo:
+        detail = ("only photo albums can be added to a composition; non-photo album items "
+                  "were ignored" if message.media_group_id else
+                  "only photos can be added to a composition")
+        await message.reply_text(
+            f"Not added: {detail}. Your collected photos are unchanged; use /done to finish "
+            "or /cancelcompose to discard.")
+        return
+    if _compose_count(compose) >= COMPOSE_MAX:
+        await message.reply_text(
+            "Not added: a composition can contain at most 10 photos. "
+            "Use /done to finish it or /cancelcompose to discard it.")
+        return
+    item = {
+        "file_id": message.photo[-1].file_id,
+        "caption": message.caption or "",
+        "caption_entities": [entity.to_dict() for entity in (message.caption_entities or [])],
+    }
+    compose["items"].append({"order": message.message_id, "media": item})
+    await message.reply_text(
+        f"Added photo to the composition: {_compose_count(compose)}/{COMPOSE_MAX}. "
+        "Use /done to finish or /cancelcompose to discard.")
 
 
 async def _album_flush(context, chat_id, draft, group_id):
@@ -355,6 +523,12 @@ async def _message(update, context):
     if not forwarded and text == "Needs attention":
         await _attention(context, chat_id)
         return
+    if not forwarded and text in COMPOSE_COMMANDS:
+        if context.user_data.get('replacement'):
+            await message.reply_text('Confirm or cancel the active replacement first.')
+            return
+        await _compose_command(context, chat_id, message, text)
+        return
     replacement = context.user_data.get('replacement')
     if replacement:
         origin = getattr(message, 'forward_origin', None)
@@ -446,6 +620,10 @@ async def _message(update, context):
     draft = context.user_data.get("draft")
     if not draft:
         await message.reply_text("Choose Create schedule to begin.", reply_markup=MENU)
+        return
+    compose = draft.get("compose")
+    if compose is not None:
+        await _compose_message(context, chat_id, draft, compose, message)
         return
     step = context.user_data.get("step")
     if step in ("start", "end"):
@@ -690,6 +868,12 @@ async def _callback(update, context):
             return
         if "end" not in draft:
             await context.bot.send_message(chat_id, "Enter both window timestamps first.")
+            return
+        if draft.get("compose") is not None:
+            await context.bot.send_message(
+                chat_id,
+                "A composition is unfinished. Use /done to add it as one post or "
+                "/cancelcompose to discard it before committing.")
             return
         if draft["pending"]:
             await context.bot.send_message(chat_id, "An album is still arriving. Wait a moment before using draft actions.")
