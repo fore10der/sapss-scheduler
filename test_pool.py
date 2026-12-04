@@ -496,10 +496,12 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
                          [m['caption_entities'] for m in saved['media']])
         await maintain(self.app)
         self.assertEqual(self.app.bot.send_message.call_args.kwargs['reply_parameters'].message_id, 10)
-        # Late members cannot escape the committed tracking record as standalone posts.
+        # Late members are rejected while the committed source is scheduled.
         later_context = self.forward_context()
-        await _message(SimpleNamespace(effective_message=self.forwarded_message(11, group='forwarded-album', photo=True)), later_context)
-        self.assertEqual(len(later_context.user_data['draft']['posts']), 1)
+        later = self.forwarded_message(11, group='forwarded-album', photo=True)
+        await _message(SimpleNamespace(effective_message=later), later_context)
+        self.assertEqual(later_context.user_data['draft']['posts'], [])
+        self.assertIn('already scheduled', later.reply_text.call_args.args[0])
         self.assertEqual(len(self.store.get_posts(sid)), 1)
 
     async def test_single_forwarded_member_preserves_empty_caption(self):
@@ -538,18 +540,15 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
         finally:
             _clear(context)
 
-    async def test_forward_of_already_scheduled_source_is_draft_local_until_commit(self):
+    async def test_forward_of_already_scheduled_source_is_rejected(self):
         from bot import _message
         self.store.create_schedule(123, self.start, self.end, [
             {**TEXT, 'source': {'chat_id': '-100', 'message_ids': [10]}}])
         context = self.forward_context()
         msg = self.forwarded_message()
         await _message(SimpleNamespace(effective_message=msg), context)
-        self.assertEqual(len(context.user_data['draft']['posts']), 1)
-        self.assertEqual(len(self.store.list_schedules()), 1)
-        with self.assertRaises(ValueError):
-            self.store.create_schedule(123, self.start, self.end,
-                                       context.user_data['draft']['posts'])
+        self.assertEqual(context.user_data['draft']['posts'], [])
+        self.assertIn('already scheduled', msg.reply_text.call_args.args[0])
         self.assertEqual(len(self.store.list_schedules()), 1)
 
     async def test_forwarded_source_commit_race_remains_atomic(self):

@@ -149,6 +149,19 @@ def _cancel_replacement_pending(replacement):
     replacement["pending"] = {}
 
 
+def _discard_draft_album(draft, gid, pending):
+    """Remove a rejected incoming album and everything already collected for it."""
+    discard = list(draft.get('album_posts', {}).pop(gid, [])) if gid is not None else []
+    if pending is not None:
+        pending['task'].cancel()
+        draft['pending'].pop(gid, None)
+        if pending['post'] not in discard:
+            discard.append(pending['post'])
+    for post in discard:
+        if post in draft['posts']:
+            draft['posts'].remove(post)
+
+
 async def _summary(context, chat_id):
     draft = context.user_data.get("draft")
     if not draft or "end" not in draft:
@@ -365,15 +378,34 @@ async def _message(update, context):
             await message.reply_text('Only text and photos are supported.')
             return
         gid = message.media_group_id
-        if gid is not None and gid in replacement.get('rejected_albums', ()):
-            await message.reply_text(
-                'This forwarded album includes a pool source already published by this '
-                'scheduler; the album cannot be used as a replacement.')
+        rejected = replacement.get('rejected_albums', {})
+        if gid is not None and gid in rejected:
+            if rejected[gid] == 'scheduled':
+                await message.reply_text(
+                    'This forwarded album was rejected because a pool source in it is '
+                    'already scheduled. Delete or replace that post first.')
+            else:
+                await message.reply_text(
+                    'This forwarded album includes a pool source already published by this '
+                    'scheduler; the album cannot be used as a replacement.')
             return
         store = context.application.bot_data["store"]
+        if store.scheduled_source_ids(
+                str(origin.chat.id), [origin.message_id],
+                exclude_post_id=replacement['post_id']):
+            if gid is not None:
+                replacement.setdefault('rejected_albums', {})[gid] = 'scheduled'
+            _cancel_replacement_pending(replacement)
+            replacement['content'] = None
+            replacement['source'] = None
+            await message.reply_text(
+                storage.SCHEDULED_SOURCE_CONFLICT + (
+                    ' The forwarded album was not added.' if gid is not None
+                    else ' It cannot be used as a replacement.'))
+            return
         if store.published_source_ids(str(origin.chat.id), [origin.message_id]):
             if gid is not None:
-                replacement.setdefault('rejected_albums', set()).add(gid)
+                replacement.setdefault('rejected_albums', {})[gid] = 'published'
             _cancel_replacement_pending(replacement)
             replacement['content'] = None
             replacement['source'] = None
@@ -456,10 +488,16 @@ async def _message(update, context):
             await message.reply_text('Not added: only text and photos are supported.')
             return
         source_chat = str(origin.chat.id)
-        if gid is not None and gid in draft.get('rejected_albums', ()):
-            await message.reply_text(
-                'Not added: this forwarded album includes a pool source already published '
-                'by this scheduler.')
+        rejected = draft.get('rejected_albums', {})
+        if gid is not None and gid in rejected:
+            if rejected[gid] == 'scheduled':
+                await message.reply_text(
+                    'Not added: this forwarded album was rejected because a pool source in '
+                    'it is already scheduled. Delete or replace that post first.')
+            else:
+                await message.reply_text(
+                    'Not added: this forwarded album includes a pool source already published '
+                    'by this scheduler.')
             return
         if pending is not None and 'source_chat' not in pending:
             await message.reply_text(
@@ -467,18 +505,19 @@ async def _message(update, context):
                 'Cancel the draft album before mixing forwarded pool posts.')
             return
         store = context.application.bot_data["store"]
+        if store.scheduled_source_ids(source_chat, [origin.message_id]):
+            if gid is not None:
+                draft.setdefault('rejected_albums', {})[gid] = 'scheduled'
+            _discard_draft_album(draft, gid, pending)
+            await message.reply_text(
+                'Not added: ' + storage.SCHEDULED_SOURCE_CONFLICT
+                + (' The forwarded album was not added.' if gid is not None else ''))
+            await _summary(context, chat_id)
+            return
         if store.published_source_ids(source_chat, [origin.message_id]):
             if gid is not None:
-                draft.setdefault('rejected_albums', set()).add(gid)
-            discard = list(draft.get('album_posts', {}).pop(gid, [])) if gid is not None else []
-            if pending is not None:
-                pending['task'].cancel()
-                draft['pending'].pop(gid, None)
-                if pending['post'] not in discard:
-                    discard.append(pending['post'])
-            for post in discard:
-                if post in draft['posts']:
-                    draft['posts'].remove(post)
+                draft.setdefault('rejected_albums', {})[gid] = 'published'
+            _discard_draft_album(draft, gid, pending)
             await message.reply_text(
                 'Not added: this pool source was already published by this scheduler. '
                 + ('The forwarded album was not added.' if gid is not None

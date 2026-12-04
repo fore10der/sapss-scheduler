@@ -4,6 +4,8 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 
 UTC = timezone.utc
+SCHEDULED_SOURCE_CONFLICT = (
+    'This pool source is already scheduled. Delete or replace that post first.')
 
 
 def schedule_times(start, end, count):
@@ -145,6 +147,26 @@ class Store:
             f'WHERE source_chat=? AND source_id IN ({placeholders})',
             (str(source_chat), *ids))}
 
+    def scheduled_source_ids(self, source_chat, source_ids, exclude_post_id=None):
+        """Return which source IDs in this channel are attached to another queued post.
+
+        Compares individual original message IDs, so album subsets and
+        regrouped forwards cannot bypass the check. Read-only.
+        """
+        ids = {int(value) for value in source_ids}
+        if not ids:
+            return set()
+        query = '''SELECT a.source_ids FROM posts p JOIN assets a ON a.id=p.asset_id
+            WHERE a.source_chat=?'''
+        params = [str(source_chat)]
+        if exclude_post_id is not None:
+            query += ' AND p.id!=?'
+            params.append(exclude_post_id)
+        found = set()
+        for row in self.db.execute(query, params):
+            found.update(ids.intersection(json.loads(row['source_ids'])))
+        return found
+
     def _reject_published(self, source_chat, source_ids):
         if self.published_source_ids(source_chat, source_ids):
             raise ValueError(
@@ -169,6 +191,8 @@ class Store:
             raise ValueError('Forwarded pool source is missing message IDs.')
         source_chat = str(source_chat)
         self._reject_published(source_chat, ids)
+        if self.scheduled_source_ids(source_chat, ids, exclude_post_id=post_id):
+            raise ValueError(SCHEDULED_SOURCE_CONFLICT)
         snapshot = self._snapshot(content)
         row = self.db.execute(
             'SELECT * FROM assets WHERE source_chat=? AND source_ids=?',
@@ -186,11 +210,6 @@ class Store:
             aid = cur.lastrowid
         else:
             aid = row['id']
-            active = self.db.execute(
-                'SELECT id FROM posts WHERE asset_id=?', (aid,)).fetchone()
-            if active is not None and active['id'] != post_id:
-                raise ValueError(
-                    'This pool source is already scheduled. Delete or replace that post first.')
             self.db.execute(
                 'UPDATE assets SET source_ids=?,content=?,group_id=NULL WHERE id=?',
                 (json.dumps(ids), json.dumps(snapshot), aid))
