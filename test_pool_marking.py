@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock, patch
 
 from telegram.error import BadRequest, Forbidden, NetworkError, RetryAfter
 
-from pool import marked_content, mark_published_sources
+from pool import marked_content, maintain, mark_published_sources
 from storage import Store
 
 
@@ -51,7 +51,8 @@ class PoolMarkingTests(unittest.IsolatedAsyncioTestCase):
         self.path = Path(self.temp.name) / 'db'
         self.store = Store(self.path)
         self.bot = SimpleNamespace(edit_message_text=AsyncMock(),
-                                   edit_message_caption=AsyncMock(), send_message=AsyncMock())
+                                   edit_message_caption=AsyncMock(), send_message=AsyncMock(),
+                                   send_media_group=AsyncMock(), send_photo=AsyncMock())
         self.app = SimpleNamespace(bot=self.bot, bot_data={'store': self.store, 'owner_id': 42})
 
     def tearDown(self):
@@ -129,6 +130,64 @@ class PoolMarkingTests(unittest.IsolatedAsyncioTestCase):
         await mark_published_sources(self.app)
         self.assertEqual(self.bot.edit_message_caption.await_count, 3)
         self.bot.send_message.assert_not_awaited()
+
+    async def test_composed_album_marks_only_tracked_originals_with_own_captions(self):
+        upload = {'file_id': 'upload', 'caption': 'untracked', 'caption_entities': []}
+        first = {**upload, 'file_id': 'pool-50', 'caption': '😀bold',
+                 'caption_entities': TEXT['entities'], 'source_id': 50}
+        second = {**upload, 'file_id': 'pool-40', 'caption': '', 'source_id': 40}
+        self.publish({'kind': 'album', 'text': '', 'entities': [],
+                      'media': [upload, first, upload, second]}, [50, 40])
+        await mark_published_sources(self.app)
+        calls = self.bot.edit_message_caption.await_args_list
+        self.assertEqual([call.kwargs['message_id'] for call in calls], [50, 40])
+        self.assertEqual(calls[0].kwargs['caption'], '😀bold\n\n#to_delete')
+        self.assertEqual([entity.to_dict() for entity in calls[0].kwargs['caption_entities']],
+                         TEXT['entities'])
+        self.assertEqual(calls[1].kwargs['caption'], '#to_delete')
+        self.assertEqual([entity.to_dict() for entity in calls[1].kwargs['caption_entities']], [])
+        self.bot.edit_message_text.assert_not_awaited()
+        self.bot.send_message.assert_not_awaited()
+        self.assertEqual([job['source_id'] for job in self.store.marking_jobs('done')], [50, 40])
+
+    async def test_maintain_marks_every_composition_original_and_replies_once(self):
+        upload = {'file_id': 'upload', 'caption': 'untracked', 'caption_entities': []}
+        first = {**upload, 'file_id': 'pool-40', 'caption': 'forty', 'source_id': 40}
+        second = {**upload, 'file_id': 'pool-50', 'caption': '', 'source_id': 50}
+        self.publish({'kind': 'album', 'text': '', 'entities': [],
+                      'media': [upload, first, upload, second]}, [40, 50])
+        self.bot.send_message.return_value = SimpleNamespace(message_id=900)
+        await maintain(self.app)
+        self.assertEqual([call.kwargs['message_id']
+                          for call in self.bot.edit_message_caption.await_args_list], [40, 50])
+        status = self.bot.send_message.await_args
+        self.assertEqual(status.kwargs['chat_id'], -100)
+        self.assertEqual(status.kwargs['reply_parameters'].message_id, 40)
+        self.assertEqual(self.bot.send_message.await_count, 1)
+        self.bot.send_media_group.assert_not_awaited()
+        self.bot.send_photo.assert_not_awaited()
+        self.assertEqual([job['source_id'] for job in self.store.marking_jobs('done')], [40, 50])
+
+    async def test_inaccessible_middle_album_member_does_not_block_later_marks(self):
+        media = [{'file_id': file, 'caption': caption, 'caption_entities': []}
+                 for file, caption in (('a', 'first'), ('b', 'second'), ('c', 'third'))]
+        self.publish({'kind': 'album', 'text': '', 'entities': [], 'media': media},
+                     [10, 11, 12])
+
+        async def edit(chat_id, message_id, **kwargs):
+            if message_id == 11:
+                raise Forbidden('Not enough rights')
+
+        self.bot.edit_message_caption.side_effect = edit
+        await mark_published_sources(self.app)
+        self.assertEqual([call.kwargs['message_id']
+                          for call in self.bot.edit_message_caption.await_args_list], [10, 11, 12])
+        failed = self.assert_terminal('failed', 'Forbidden')
+        self.assertEqual((failed['source_id'], failed['reported']), (11, 1))
+        self.assertEqual([job['source_id'] for job in self.store.marking_jobs('done')], [10, 12])
+        self.bot.edit_message_text.assert_not_awaited()
+        self.bot.send_message.assert_awaited_once()
+        self.assertIn('message #11', self.bot.send_message.await_args.args[1])
 
     async def test_overlength_content_is_not_edited_and_reports_failed(self):
         for kind, limit, mid in (('text', 4096, 10), ('photo', 1024, 20)):
